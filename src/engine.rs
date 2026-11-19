@@ -513,7 +513,7 @@ mod tests {
             // Five custom domains share this parent, exercising LCA beyond four filters.
             ancestors[302..307].fill(1);
             KmerDatabase::new(
-                35, 31, seed, TOGGLE_MASK, keys.len(), mphf, fingerprints,
+                35, 31, seed, TOGGLE_MASK, keys.len(), mphf, fingerprints, 2,
                 vec![299; keys.len()], taxids, ancestors, None, None,
             ).save(&dir.join("db").to_string_lossy())?;
             let mut domains = Vec::new();

@@ -26,7 +26,12 @@ fn challenge_is_opt_in_and_checks_all_prepared_fastas() -> anyhow::Result<()> {
     fs::write(genome.join("_domain.custom.fna"), format!(">CUSTOM\n{b}\n"))?;
     fs::write(genome.join("_target.empty.fna"), "")?;
 
-    for (args, expected) in [(vec![], 3), (vec!["--challenge"], 1)] {
+    for (args, expected, fp_width) in [
+        (vec![], 3, 2),
+        (vec!["--challenge"], 1, 2),
+        (vec!["--fingerprint", "32"], 3, 4),
+        (vec!["--challenge", "--fingerprint", "32"], 1, 4),
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_tdkc"))
             .args(["build", "-a", "-j", "1", "--db"])
             .arg(&db)
@@ -34,9 +39,10 @@ fn challenge_is_opt_in_and_checks_all_prepared_fastas() -> anyhow::Result<()> {
             .output()?;
         let log = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{log}");
-        assert_eq!(log.contains("Challenging minimizers"), !args.is_empty());
+        assert_eq!(log.contains("Challenging minimizers"), args.contains(&"--challenge"));
         let meta = tdkc::database::read_meta(&db.join("db").to_string_lossy())?;
         assert_eq!(meta.num_minimizers, expected, "{log}");
+        assert_eq!(fs::metadata(db.join("db.fp"))?.len(), expected as u64 * fp_width);
 
         let query = Command::new(env!("CARGO_BIN_EXE_tdkc"))
             .current_dir(&db)

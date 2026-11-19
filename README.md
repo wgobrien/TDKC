@@ -158,6 +158,7 @@ You can find an example `targets.txt` in the `data/` directory of this repo. The
 | `-l` | `31` | Minimizer length l |
 | `-a` | off | Enable accession tracking |
 | `--challenge` | off | Remove target minimizers found in non-target records across all prepared genome FASTAs. |
+| `--fingerprint` | `16` | Fingerprint bits per minimizer (`16` or `32`). Recommend 32 if classification is run on a surveillance scale |
 
 ---
 

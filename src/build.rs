@@ -27,6 +27,7 @@ pub struct BuildConfig {
     pub l: usize,
     pub names_dmp_path: String,
     pub domain_taxids: Vec<u32>,
+    pub fp_width: usize,
 }
 
 const NUM_SHARDS: usize = 256;
@@ -148,6 +149,7 @@ pub fn run_build(config: BuildConfig) -> Result<()> {
         TOGGLE_MASK,
         config.track_accessions,
         &config.domain_taxids,
+        config.fp_width,
     )?;
 
     let phase = Instant::now();
@@ -177,6 +179,7 @@ fn build_database_from_shards(
     toggle_mask: u64,
     track_accessions: bool,
     domain_taxids: &[u32],
+    fp_width: usize,
 ) -> Result<KmerDatabase> {
     let start = Instant::now();
     eprintln!("\nBuilding k-mer database");
@@ -246,7 +249,7 @@ fn build_database_from_shards(
 
     eprintln!("\nPopulating arrays...");
     let phase = Instant::now();
-    let mut fingerprints = vec![0u16; num_minimizers];
+    let mut fingerprints = vec![0u32; num_minimizers];
     let mut taxid_indices: Vec<TaxIdx> = vec![0; num_minimizers];
     let mut accessions = track_accessions
         .then(|| EqClassAccessions::new_empty(num_minimizers));
@@ -323,6 +326,7 @@ fn build_database_from_shards(
         num_minimizers,
         mphf,
         fingerprints,
+        fp_width,
         taxid_indices,
         index_to_taxid,
         ancestor_matrix,
