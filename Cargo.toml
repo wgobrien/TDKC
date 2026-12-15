@@ -19,14 +19,11 @@ serde = { version = "1", features = ["derive"] }
 rayon = "1"
 needletail = "0.7"
 anyhow = "1"
-dashmap = "6"
 num_cpus = "1"
 rustc-hash = "2"
 flate2 = { version = "1", features = ["zlib-ng"], default-features = false }
 crossbeam-channel = "0.5"
 libc = "0.2"
-memmap2 = "0.9"
-fastbloom = { version = "0.17", features = ["serde"] }
 hyperloglogplus = "0.4"
 reqwest = { version = "0.13", features = ["stream", "default-tls"], default-features = false }
 async-compression = { version = "0.4", features = ["tokio", "gzip", "zstd"] }
