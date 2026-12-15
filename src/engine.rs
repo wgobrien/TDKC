@@ -89,40 +89,40 @@ impl Engine {
 
         let mut bg_filters = Vec::new();
         if cfg.background {
-            let domains = crate::custom::load_domains(std::path::Path::new(&cfg.db_dir))?;
-            let mut paths: Vec<(String, u32)> =
-                domains.iter()
-                    .map(|d| (format!("{}.{}.bloom", db_prefix, d.identity), d.taxid))
-                    .collect();
+            let root = std::path::Path::new(&cfg.db_dir);
+            let domains = crate::custom::query_domains(root)?;
+            let installed = crate::build_domain::installed(root, (db.k, db.l, db.spaced_seed_mask, db.toggle_mask))?;
+            let mut paths = Vec::new();
+            let mut add = |id: &str, taxid| {
+                let path = format!("{db_prefix}.{id}.bloom");
+                let active = match &installed {
+                    Some(rows) => rows.contains_key(id),
+                    None => std::path::Path::new(&path).exists(),
+                };
+                if active { paths.push((path, taxid)); }
+            };
             if domains.is_empty() {
                 for label in ["bacteria", "archaea", "viral", "fungi"] {
-                    paths.push((
-                        format!("{}.{}.bloom", db_prefix, label),
-                        crate::custom::default_domain_taxid(label).unwrap(),
-                    ));
+                    add(label, crate::custom::default_domain_taxid(label).unwrap());
                 }
+            } else {
+                for domain in domains { add(&domain.identity, domain.taxid); }
             }
-            paths.retain(|(path, _)| std::path::Path::new(path).exists());
 
             // Load the filters concurrently -- they are independent files, and each individual
             // load is itself internally parallel. Results are collected in registry order so
             // background LCA resolution stays deterministic regardless of completion order.
-            let loaded: Vec<Option<(DomainBloomFilter, u32)>> = pool.install(|| {
+            bg_filters = pool.install(|| {
                 paths
                     .par_iter()
                     .map(|(path, taxid)| {
                         eprintln!("Loading background filter: {}", path);
-                        match DomainBloomFilter::load(path) {
-                            Ok(filter) => Some((filter, *taxid)),
-                            Err(e) => {
-                                eprintln!("Failed to load {}: {}", path, e);
-                                None
-                            }
-                        }
+                        DomainBloomFilter::load(path)
+                            .map(|filter| (filter, *taxid))
+                            .map_err(|e| anyhow::anyhow!("Failed to load {path}: {e}"))
                     })
-                    .collect()
-            });
-            bg_filters.extend(loaded.into_iter().flatten());
+                    .collect::<Result<Vec<_>>>()
+            })?;
         }
 
         if !bg_filters.is_empty() {
@@ -520,7 +520,7 @@ mod tests {
             for i in 2..7 {
                 let identity = format!("custom_{i}");
                 let filter = DomainBloomFilter::new(vec![255], 1, 8);
-                std::fs::write(dir.join(format!("db.{identity}.bloom")), bincode::serialize(&filter)?)?;
+                std::fs::write(dir.join(format!("db.{identity}.bloom")), crate::wire::serialize(&filter)?)?;
                 domains.push(crate::custom::CustomDomain {
                     identity, label: "custom".into(), taxid: 2_000_000 + i,
                     fasta: String::new(), sha256: String::new(),
@@ -546,7 +546,7 @@ mod tests {
             std::fs::remove_file(dir.join("genome/domains.tsv"))?;
             for label in ["archaea", "viral"] {
                 let filter = DomainBloomFilter::new(vec![255], 1, 8);
-                std::fs::write(dir.join(format!("db.{label}.bloom")), bincode::serialize(&filter)?)?;
+                std::fs::write(dir.join(format!("db.{label}.bloom")), crate::wire::serialize(&filter)?)?;
             }
             let legacy = Engine::load(&EngineConfig {
                 db_dir: dir.to_string_lossy().into_owned(), accessions: false,

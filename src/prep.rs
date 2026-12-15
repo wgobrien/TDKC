@@ -1,8 +1,11 @@
+mod refresh;
+pub use refresh::{check_ready, refresh};
 mod download;
 mod pipeline;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use anyhow::{Context, Result};
+use crate::custom::FastaCompression;
 use crate::taxonomy::{load_target_taxids, TargetTaxIDManager, TaxonomyTree};
 use rustc_hash::FxHashMap;
 use std::fs::File;
@@ -23,6 +26,7 @@ pub struct PrepConfig {
     pub custom_domain: bool,
     pub domain_taxid: Option<u32>,
     pub no_mask: bool,
+    pub taxutils: bool,
 }
 
 fn ensure_dustmasker_available() -> Result<()> {
@@ -41,7 +45,38 @@ fn ensure_dustmasker_available() -> Result<()> {
     }
 }
 
+fn parse_custom_paths(value: &str) -> Result<Vec<String>> {
+    // Preserve existing single-file invocations for paths containing commas.
+    if Path::new(value).is_file() {
+        return Ok(vec![value.to_owned()]);
+    }
+
+    value
+        .split(',')
+        .map(|path| {
+            let path = path.trim();
+            if path.is_empty() {
+                anyhow::bail!("--custom contains an empty FASTA path");
+            }
+            if let Some(relative) = path.strip_prefix("~/") {
+                let home = std::env::var("HOME").context("Cannot expand ~/ in --custom without HOME")?;
+                return Ok(format!("{home}/{relative}"));
+            }
+            Ok(path.to_owned())
+        })
+        .collect()
+}
+
 pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
+    let custom_paths = match &cfg.custom_fasta {
+        Some(value) => parse_custom_paths(value)?,
+        None => Vec::new(),
+    };
+    let has_custom = !custom_paths.is_empty();
+    if custom_paths.len() > 1 && cfg.domain_taxid.is_some() {
+        anyhow::bail!("--domain-taxid requires a single custom FASTA");
+    }
+
     if !cfg.no_mask {
         ensure_dustmasker_available()?;
     }
@@ -53,6 +88,12 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
         .await
         .context("Failed to create output genome directory")?;
 
+    let lock = crate::references::lock(&genome_dir)?;
+    check_ready(&out_dir)?;
+    let refreshed = genome_dir.join(".refreshed").try_exists()?;
+    if refreshed {
+        refresh::check_destination(&out_dir)?;
+    }
     let targets = load_target_taxids(&cfg.targets_file)?;
     let stored_targets = out_dir.join("targets.txt");
     if stored_targets.exists() {
@@ -68,14 +109,18 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
     let backend = make_backend(BackendKind::Http)?;
     let tax_dir = out_dir.join("taxonomy");
     let taxonomy_existed = tax_dir.exists();
-    let tax_paths = if cfg.custom_fasta.is_some() && taxonomy_existed {
-        crate::custom::validate_existing_taxonomy(&tax_dir)?;
+    let tax_paths = if has_custom && taxonomy_existed {
+        crate::custom::validate_existing_taxonomy(&tax_dir, cfg.taxutils)?;
         download::TaxdumpPaths { nodes_dmp: tax_dir.join("nodes.dmp"), names_dmp: tax_dir.join("names.dmp") }
     } else {
         download_taxdump(&backend, &out_dir).await?
     };
-    if cfg.custom_fasta.is_some() && !taxonomy_existed {
-        prefetch_acc2taxid(&backend, &tax_dir).await?;
+    if has_custom && !taxonomy_existed {
+        if cfg.taxutils {
+            prefetch_taxutils_acc2taxid(&tax_dir, cfg.threads).await?;
+        } else {
+            prefetch_acc2taxid(&backend, &tax_dir).await?;
+        }
     }
 
 
@@ -88,7 +133,7 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
     
     eprintln!("Found {} target taxids in the tree.", relevant_taxids.len());
 
-    let mut domain_list: Vec<String> = if cfg.custom_fasta.is_some() {
+    let mut domain_list: Vec<String> = if has_custom {
         Vec::new()
     } else {
         cfg.domains.as_deref().unwrap_or("bacteria,viral,archaea,human,plasmid").split(',')
@@ -97,12 +142,16 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
             .collect()
     };
 
-    if cfg.custom_fasta.is_none() && !domain_list.iter().any(|d| d == "univec" || d == "univec_core") {
+    if !has_custom && !domain_list.iter().any(|d| d == "univec" || d == "univec_core") {
         domain_list.push("univec_core".to_string());
     }
 
     if domain_list.iter().any(|d| d == "plasmid") {
-        prefetch_acc2taxid(&backend, &tax_dir).await?;
+        if cfg.taxutils {
+            prefetch_taxutils_acc2taxid(&tax_dir, cfg.threads).await?;
+        } else {
+            prefetch_acc2taxid(&backend, &tax_dir).await?;
+        }
     }
 
     let mut total_stats = PipelineStats::default();
@@ -125,7 +174,7 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
 
             sources.push(GenomeSource {
                 fetch_path: meta.fetch_path,
-                gzipped: false,
+                compression: FastaCompression::Plain,
                 taxid: meta.taxid,
                 assembly_accession: meta.filename,
             });
@@ -148,13 +197,17 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
                 }
                 sources.push(GenomeSource {
                     fetch_path: local.to_string_lossy().into_owned(),
-                    gzipped: false,
+                    compression: FastaCompression::Plain,
                     taxid: 0, 
                     assembly_accession: fname,
                 });
             }
 
-            let map = fetch_acc2taxid_filtered(&backend, &wanted, &tax_dir, cfg.threads).await?;
+            let map = if cfg.taxutils {
+                fetch_acc2taxid_taxutils(&wanted, &tax_dir, cfg.threads).await?
+            } else {
+                fetch_acc2taxid_filtered(&backend, &wanted, &tax_dir, cfg.threads).await?
+            };
             domain_custom_map = Some(Arc::new(map));
 
         } else {
@@ -166,7 +219,7 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
                     Ok(path) => {
                         sources.push(GenomeSource {
                             fetch_path: path,
-                            gzipped: true, // RefSeq is always gzipped
+                            compression: FastaCompression::Gzip,
                             taxid: entry.taxid,
                             assembly_accession: entry.assembly_accession,
                         });
@@ -202,6 +255,7 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
             let _ = tokio::fs::remove_dir_all(genome_dir.join(".plasmid_cache")).await;
         }
 
+        total_stats.fingerprints.extend(stats.fingerprints);
         total_stats.genomes_processed += stats.genomes_processed;
         total_stats.records_processed += stats.records_processed;
         total_stats.records_in_target += stats.records_in_target;
@@ -212,7 +266,7 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
             .with_context(|| format!("write done marker {}", done_marker.display()))?;
     }
 
-    if cfg.custom_fasta.is_none() {
+    if !has_custom {
         let mut registered = crate::custom::load_domains(&out_dir)?;
         let mut changed = false;
         for domain in &domain_list {
@@ -247,11 +301,10 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
         }
     }
 
-    if let Some(custom_path) = &cfg.custom_fasta {
-        let custom_path_obj = Path::new(custom_path);
+    for custom_path in custom_paths {
         eprintln!("\nInspecting custom FASTA: {}", custom_path);
         let inspect_started = Instant::now();
-        let inspect_path = custom_path_obj.to_path_buf();
+        let inspect_path = PathBuf::from(&custom_path);
         let info = tokio::task::spawn_blocking(move || crate::custom::inspect(&inspect_path))
             .await
             .context("custom FASTA inspection task panicked")??;
@@ -299,13 +352,17 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
             eprintln!("\nCustom FASTA {} already added, skipping sequence processing.", info.identity);
         } else {
             eprintln!("\nProcessing custom FASTA: {} as {}", custom_path, info.identity);
-            let custom_map = fetch_acc2taxid_filtered(
-                &backend,
-                &info.accessions,
-                &tax_dir,
-                cfg.threads,
-            )
-            .await?;
+            let custom_map = if cfg.taxutils {
+                fetch_acc2taxid_taxutils(&info.accessions, &tax_dir, cfg.threads).await?
+            } else {
+                fetch_acc2taxid_filtered(
+                    &backend,
+                    &info.accessions,
+                    &tax_dir,
+                    cfg.threads,
+                )
+                .await?
+            };
             let mut unresolved: Vec<&String> = info
                 .accessions
                 .iter()
@@ -327,7 +384,7 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
             }
             let custom_source = GenomeSource {
                 fetch_path: custom_path.clone(),
-                gzipped: custom_path.to_ascii_lowercase().ends_with(".gz"),
+                compression: FastaCompression::from_path(Path::new(&custom_path)),
                 taxid: 0,
                 assembly_accession: info.identity.clone(),
             };
@@ -353,6 +410,7 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
             };
             let stats = run_pipeline(pipeline_cfg, vec![custom_source]).await?;
             finalize_shared(shared_writers, shared_handles).await?;
+            total_stats.fingerprints.extend(stats.fingerprints);
             total_stats.genomes_processed += stats.genomes_processed;
             total_stats.records_processed += stats.records_processed;
             total_stats.records_in_target += stats.records_in_target;
@@ -388,7 +446,19 @@ pub async fn run_prep(cfg: PrepConfig) -> Result<()> {
         }
     }
 
+    // A refreshed database still contains the original custom partitions.
+    // Concatenating their old target halves would undo the new selection.
+    if refreshed {
+        drop(lock);
+        return refresh(&out_dir, &cfg.targets_file, cfg.threads, cfg.taxutils);
+    }
     finalize_outputs(&out_dir, &genome_dir).await?;
+    let sources = crate::references::discover(&out_dir)?;
+    if sources.iter().flat_map(|s| &s.paths).all(|path| {
+        total_stats.fingerprints.contains_key(path.file_name().unwrap().to_str().unwrap())
+    }) {
+        crate::references::save_inventory(&out_dir, &sources, &total_stats.fingerprints)?;
+    }
 
     eprintln!("Prep is done!");
     eprintln!("Total target accessions: {}", total_stats.records_in_target);

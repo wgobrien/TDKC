@@ -24,6 +24,23 @@ pub struct CustomIdentity {
     pub unparseable_headers: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FastaCompression {
+    Plain,
+    Gzip,
+    Zstd,
+}
+
+impl FastaCompression {
+    pub(crate) fn from_path(path: &Path) -> Self {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("gz") => Self::Gzip,
+            Some(ext) if ext.eq_ignore_ascii_case("zst") => Self::Zstd,
+            _ => Self::Plain,
+        }
+    }
+}
+
 struct HashingReader<R> {
     inner: R,
     hasher: Sha256,
@@ -56,8 +73,10 @@ fn label_from_path(path: &Path) -> Result<String> {
         .and_then(|s| s.to_str())
         .ok_or_else(|| anyhow::anyhow!("Custom FASTA has no valid UTF-8 filename"))?;
     let mut stem = name.to_string();
-    if stem.to_ascii_lowercase().ends_with(".gz") {
-        stem.truncate(stem.len() - 3);
+    match FastaCompression::from_path(path) {
+        FastaCompression::Plain => {}
+        FastaCompression::Gzip => stem.truncate(stem.len() - ".gz".len()),
+        FastaCompression::Zstd => stem.truncate(stem.len() - ".zst".len()),
     }
     for suffix in [".fasta", ".fna", ".fa"] {
         if stem.to_ascii_lowercase().ends_with(suffix) {
@@ -118,28 +137,18 @@ fn collect_accessions<R: BufRead>(reader: &mut R) -> Result<(HashSet<String>, u6
 pub fn inspect(path: &Path) -> Result<CustomIdentity> {
     let label = label_from_path(path)?;
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let gzipped = path
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .ends_with(".gz");
-
-    let (accessions, unparseable_headers, sha256) = if gzipped {
-        let hashing = HashingReader::new(file);
-        let decoder = GzDecoder::new(hashing);
-        let mut reader = BufReader::with_capacity(1024 * 1024, decoder);
-        let (accessions, unparseable_headers) = collect_accessions(&mut reader)?;
-        let decoder = reader.into_inner();
-        let mut hashing = decoder.into_inner();
-        std::io::copy(&mut hashing, &mut std::io::sink())?;
-        (accessions, unparseable_headers, hashing.finalize())
-    } else {
-        let hashing = HashingReader::new(file);
-        let mut reader = BufReader::with_capacity(1024 * 1024, hashing);
-        let (accessions, unparseable_headers) = collect_accessions(&mut reader)?;
-        let mut hashing = reader.into_inner();
-        std::io::copy(&mut hashing, &mut std::io::sink())?;
-        (accessions, unparseable_headers, hashing.finalize())
+    let mut hashing = HashingReader::new(file);
+    let reader: Box<dyn Read> = match FastaCompression::from_path(path) {
+        FastaCompression::Plain => Box::new(&mut hashing),
+        FastaCompression::Gzip => Box::new(GzDecoder::new(&mut hashing)),
+        FastaCompression::Zstd => Box::new(zstd::stream::read::Decoder::new(&mut hashing)?),
     };
+    let mut reader = BufReader::with_capacity(1024 * 1024, reader);
+    let (accessions, unparseable_headers) =
+        collect_accessions(&mut reader).with_context(|| format!("reading {}", path.display()))?;
+    drop(reader);
+    std::io::copy(&mut hashing, &mut std::io::sink())?;
+    let sha256 = hashing.finalize();
 
     let identity = format!("{}_{}", label, &sha256[..12]);
     Ok(CustomIdentity {
@@ -151,19 +160,39 @@ pub fn inspect(path: &Path) -> Result<CustomIdentity> {
     })
 }
 
-pub fn validate_existing_taxonomy(tax_dir: &Path) -> Result<()> {
-    let required = [
-        "nodes.dmp",
-        "names.dmp",
-        "nucl_gb.accession2taxid",
-        "nucl_wgs.accession2taxid",
-    ];
-    let missing: Vec<&str> = required
+pub fn validate_existing_taxonomy(tax_dir: &Path, use_taxutils: bool) -> Result<()> {
+    let mut missing: Vec<&str> = ["nodes.dmp", "names.dmp"]
         .into_iter()
         .filter(|n| !tax_dir.join(n).is_file())
         .collect();
+    if use_taxutils {
+        let has_db = tax_dir.join("nucl.accession2taxid.db").is_file();
+        if !has_db {
+            let missing_gz: Vec<&str> = [
+                "nucl_gb.accession2taxid.gz",
+                "nucl_wgs.accession2taxid.gz",
+            ]
+            .into_iter()
+            .filter(|n| !tax_dir.join(n).is_file())
+            .collect();
+            if !missing_gz.is_empty() {
+                missing.push("nucl.accession2taxid.db");
+                missing.extend(missing_gz);
+            }
+        }
+    } else {
+        missing.extend(
+            ["nucl_gb.accession2taxid", "nucl_wgs.accession2taxid"]
+                .into_iter()
+                .filter(|n| !tax_dir.join(n).is_file()),
+        );
+    }
     if !missing.is_empty() {
-        anyhow::bail!("Existing taxonomy directory {} is incomplete; missing: {}. Custom mode will not download into an existing taxonomy directory.", tax_dir.display(), missing.join(", "));
+        anyhow::bail!(
+            "Existing taxonomy directory {} is incomplete; missing: {}. Custom mode will not download into an existing taxonomy directory.",
+            tax_dir.display(),
+            missing.join(", ")
+        );
     }
     Ok(())
 }
@@ -220,8 +249,20 @@ fn registry_path(db_dir: &Path) -> PathBuf {
 }
 
 pub fn load_domains(db_dir: &Path) -> Result<Vec<CustomDomain>> {
-    let path = registry_path(db_dir);
-    let file = match File::open(&path) {
+    read_registry(&registry_path(db_dir))
+}
+
+pub fn query_domains(db_dir: &Path) -> Result<Vec<CustomDomain>> {
+    let snapshot = db_dir.join("domains.tsv");
+    if snapshot.try_exists()? {
+        read_registry(&snapshot)
+    } else {
+        load_domains(db_dir)
+    }
+}
+
+fn read_registry(path: &Path) -> Result<Vec<CustomDomain>> {
+    let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
@@ -248,7 +289,14 @@ pub fn load_domains(db_dir: &Path) -> Result<Vec<CustomDomain>> {
 }
 
 pub fn save_domains(db_dir: &Path, domains: &[CustomDomain]) -> Result<()> {
-    let path = registry_path(db_dir);
+    write_registry(&registry_path(db_dir), domains)
+}
+
+pub fn save_snapshot(db_dir: &Path, domains: &[CustomDomain]) -> Result<()> {
+    write_registry(&db_dir.join("domains.tsv"), domains)
+}
+
+fn write_registry(path: &Path, domains: &[CustomDomain]) -> Result<()> {
     let tmp = path.with_extension("tsv.tmp");
     let mut out = File::create(&tmp)?;
     writeln!(out, "identity\tlabel\ttaxid\tfasta\tsha256")?;

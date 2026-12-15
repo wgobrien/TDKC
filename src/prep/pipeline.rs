@@ -12,7 +12,8 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinHandle;
 
-use super::download::{stream_gz, stream_raw, stream_local_raw, stream_local_gz, with_retry, Backend};
+use super::download::{stream_gz, stream_local, stream_raw, with_retry, Backend};
+use crate::custom::FastaCompression;
 
 // Gotta stream the file and split at record boundaries when chunk size exceeds the threshold,
 // otherwise, dustmasking windows will break
@@ -20,7 +21,7 @@ use super::download::{stream_gz, stream_raw, stream_local_raw, stream_local_gz, 
 #[derive(Clone, Debug)]
 pub struct GenomeSource {
     pub fetch_path: String,
-    pub gzipped: bool,
+    pub compression: FastaCompression,
     pub taxid: u32,
     pub assembly_accession: String,
 }
@@ -156,7 +157,7 @@ pub struct PipelineConfig {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BackgroundOutput {
-    /// Preserve the downloaded-domain layout: the full FASTA is used as a challenger.
+    /// Retain the full downloaded FASTA for domain filters and optional challenges.
     Challenger,
     /// Write only non-target records to an underscore-prefixed domain FASTA.
     Domain,
@@ -187,11 +188,12 @@ fn writes_background(output: BackgroundOutput, is_target: bool) -> bool {
 
 #[inline]
 fn writes_prelim_map(output: BackgroundOutput, is_target: bool) -> bool {
-    output == BackgroundOutput::Challenger || is_target
+    output != BackgroundOutput::Discard || is_target
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct PipelineStats {
+    pub fingerprints: crate::references::Inventory,
     pub genomes_processed: u64,
     pub records_processed: u64,
     pub records_in_target: u64,
@@ -382,19 +384,12 @@ async fn download_one(
         // lets check if this path actually exists on your computer
         let is_local = std::path::Path::new(&source.fetch_path).exists();
         
-        let pair = if is_local {
-            if source.gzipped {
-                stream_local_gz(&source.fetch_path).await?
-            } else {
-                stream_local_raw(&source.fetch_path).await?
+        let pair = match (is_local, source.compression) {
+            (true, compression) | (_, compression @ FastaCompression::Zstd) => {
+                stream_local(&source.fetch_path, compression).await?
             }
-        } else {
-            // It's not local, so fetch it from NCBI
-            if source.gzipped {
-                stream_gz(&backend, &source.fetch_path).await?
-            } else {
-                stream_raw(&backend, &source.fetch_path).await?
-            }
+            (false, FastaCompression::Gzip) => stream_gz(&backend, &source.fetch_path).await?,
+            (false, FastaCompression::Plain) => stream_raw(&backend, &source.fetch_path).await?,
         };
         Ok::<_, anyhow::Error>(pair)
     })
@@ -641,7 +636,9 @@ async fn run_sink(
     drop_unmapped: bool,
     background_output: BackgroundOutput,
 ) -> Result<PipelineStats> {
-    let mut background_w = match background_path {
+    let mut background_hash = crate::references::Fingerprint::default();
+    let mut target_hash = crate::references::Fingerprint::default();
+    let mut background_w = match &background_path {
         Some(path) => {
             let file = TokioFile::create(&path)
                 .await
@@ -690,11 +687,15 @@ async fn run_sink(
             let is_target = relevant.contains(&actual_taxid);
 
             if is_target {
+                if background_output != BackgroundOutput::Challenger {
+                    target_hash.add(&rec.record_id, &rec.seq, true);
+                }
                 append_fasta_record(&mut target_batch, &rec.header, &rec.seq, 80);
                 stats.records_in_target += 1;
             }
 
             if writes_background(background_output, is_target) {
+                background_hash.add(&rec.record_id, &rec.seq, is_target);
                 append_fasta_record(&mut background_batch, &rec.header, &rec.seq, 80);
                 if background_output == BackgroundOutput::Domain {
                     stats.records_in_domain += 1;
@@ -726,6 +727,12 @@ async fn run_sink(
     }
     target_w.flush().await?;
     stats.output_write_time += flush_started.elapsed();
+    if let Some(path) = background_path {
+        stats.fingerprints.insert(path.file_name().unwrap().to_string_lossy().into_owned(), background_hash.finish());
+    }
+    if background_output != BackgroundOutput::Challenger && stats.records_in_target > 0 {
+        stats.fingerprints.insert(format!("_target.{domain_name}.fna"), target_hash.finish());
+    }
     stats.genomes_processed = seen_assemblies.len() as u64;
     Ok(stats)
 }
@@ -854,7 +861,7 @@ mod tests {
         assert!(!writes_background(BackgroundOutput::Domain, true));
         assert!(writes_background(BackgroundOutput::Domain, false));
         assert!(writes_prelim_map(BackgroundOutput::Domain, true));
-        assert!(!writes_prelim_map(BackgroundOutput::Domain, false));
+        assert!(writes_prelim_map(BackgroundOutput::Domain, false));
 
         assert!(!writes_background(BackgroundOutput::Discard, true));
         assert!(!writes_background(BackgroundOutput::Discard, false));
@@ -931,14 +938,14 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(base.join("_prelim.sample.txt")).unwrap(),
-            "TARGET.1\t10\n"
+            "TARGET.1\t10\nOTHER.1\t20\n"
         );
 
         std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
-    fn custom_domain_path_is_excluded_from_challenger_discovery() {
+    fn custom_domain_path_uses_domain_prefix() {
         let path = background_path(
             Path::new("genome"),
             "sample_deadbeef",
@@ -946,6 +953,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(path, Path::new("genome/_domain.sample_deadbeef.fna"));
-        assert!(path.file_name().unwrap().to_string_lossy().starts_with('_'));
     }
 }

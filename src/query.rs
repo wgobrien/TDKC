@@ -313,11 +313,13 @@ struct ClassifyCtx<'a> {
 
 struct Scratch {
     minimizer_buf: Vec<u64>,
+    queue: std::collections::VecDeque<(u64, usize)>,
     runs: Vec<(u64, u32)>,
     run_lookup: Vec<u32>,
     lookups: Vec<Lookup>,
     lk_scratch: Vec<u32>,
     spans: Vec<(u32, u32, u32, u32)>,
+    hit_taxa: Vec<TaxIdx>,
     taxid_counts: Vec<u32>,
     path_weights: Vec<u32>,
     best: Vec<TaxIdx>,
@@ -330,14 +332,16 @@ impl Scratch {
     fn new(n_taxa: usize) -> Self {
         Self {
             minimizer_buf: Vec::with_capacity(512),
+            queue: Default::default(),
             runs: Vec::with_capacity(GROUP * 128),
             run_lookup: Vec::with_capacity(GROUP * 128),
             lookups: Vec::with_capacity(GROUP * 128),
             lk_scratch: Vec::with_capacity(GROUP * 128),
             spans: Vec::with_capacity(GROUP),
+            hit_taxa: Vec::new(),
             taxid_counts: vec![0u32; n_taxa.max(1)],
             path_weights: vec![0u32; n_taxa.max(1)],
-            best: Vec::with_capacity(n_taxa.max(1)),
+            best: Vec::new(),
             cand: vec![0u64; (n_taxa.max(1) + 63) / 64],
             acc_buf: Vec::new(),
             itoa: itoa::Buffer::new(),
@@ -348,7 +352,7 @@ impl Scratch {
 #[inline(always)]
 fn scan_append(scanner: &MinimizerScanner, seq: &[u8], sc: &mut Scratch) {
     let mut buf = std::mem::take(&mut sc.minimizer_buf);
-    scanner.scan_into(seq, &mut buf);
+    scanner.scan_with_queue(seq, &mut buf, &mut sc.queue);
     let mut cur: u64 = 0;
     let mut len: u32 = 0;
     for &m in &buf {
@@ -459,7 +463,9 @@ fn classify_batch(
 
             let mut valid_hits: usize = 0;
             let counts = &mut sc.taxid_counts[..];
-            counts[..n].fill(0);
+            for i in sc.hit_taxa.drain(..) {
+                counts[i as usize] = 0;
+            }
             let mut target_hit_groups: usize = 0;
             let mut bg_hit_groups: usize = 0;
 
@@ -472,25 +478,21 @@ fn classify_batch(
                     }
                     let (m, len) = sc.runs[r];
                     let lk = &sc.lookups[li as usize];
-                    if lk.is_hit {
-                        valid_hits += len as usize;
-                        let ti = lk.taxid_idx as usize;
-                        if ti < n {
-                            counts[ti] += len;
-                        }
-                        if m != last_minimizer {
-                            target_hit_groups += 1;
-                            last_minimizer = m;
-                        }
+                    let (taxon, groups) = if lk.is_hit {
+                        (lk.taxid_idx, &mut target_hit_groups)
                     } else if lk.bg_taxid != 0 {
-                        valid_hits += len as usize;
-                        if let Some(di) = db.get_taxid_index(lk.bg_taxid) {
-                            counts[di as usize] += len;
-                        }
-                        if m != last_minimizer {
-                            bg_hit_groups += 1;
-                            last_minimizer = m;
-                        }
+                        let Some(idx) = db.get_taxid_index(lk.bg_taxid) else { continue };
+                        (idx, &mut bg_hit_groups)
+                    } else { continue };
+                    let Some(count) = counts.get_mut(taxon as usize) else { continue };
+                    if *count == 0 {
+                        sc.hit_taxa.push(taxon);
+                    }
+                    *count += len;
+                    valid_hits += len as usize;
+                    if m != last_minimizer {
+                        *groups += 1;
+                        last_minimizer = m;
                     }
                 }
             }
@@ -508,38 +510,26 @@ fn classify_batch(
                 continue;
             }
 
-            let pw = &mut sc.path_weights[..];
-            pw[..n].fill(0);
-            let mut max_w = 0u32;
-            for j in 0..n {
-                let cj = counts[j];
-                if cj > 0 {
-                    // If j is an ancestor of i or vice versa, hit contribute to i's path
-                    for &d in &db.desc_lists[j] {
-                        let v = pw[d as usize] + cj;
-                        pw[d as usize] = v;
-                        if v > max_w {
-                            max_w = v;
-                        }
-                    }
-                }
-            }
-
-            if max_w == 0 {
-                continue;
-            }
-
-            // tie breaker
+            // Only visited paths can win. Reset their weights as we collect ties.
             let best = &mut sc.best;
             best.clear();
-            for i2 in 0..n {
-                if pw[i2] == max_w {
-                    best.push(i2 as TaxIdx);
+            let pw = &mut sc.path_weights;
+            let mut max_w = 0;
+            for &taxon in &sc.hit_taxa {
+                let count = counts[taxon as usize];
+                for &d in &db.desc_lists[taxon as usize] {
+                    let weight = &mut pw[d as usize];
+                    if *weight == 0 {
+                        best.push(d);
+                    }
+                    *weight += count;
+                    max_w = max_w.max(*weight);
                 }
             }
-            let nbest = best.len();
 
-            let resolved: Option<TaxIdx> = if nbest == 1 {
+            best.retain(|&i| std::mem::take(&mut pw[i as usize]) == max_w);
+
+            let resolved: Option<TaxIdx> = if best.len() == 1 {
                 Some(best[0])
             } else {
                 // Doing LCA here, but LCA must be an ancestor all tied nodes
@@ -592,7 +582,9 @@ fn classify_batch(
                 None => {
                     if !ctx.no_output {
                         write_prefix(&mut local_output, b"A", header);
-                        for (bi, &b) in best[..nbest].iter().enumerate() {
+                        // Preserve database order regardless of which hit came first.
+                        best.sort_unstable();
+                        for (bi, &b) in best.iter().enumerate() {
                             if bi > 0 {
                                 local_output.push(b',');
                             }
@@ -903,7 +895,14 @@ fn read_paired_batches(r1_path: &str, r2_path: &str, batch_size: usize, tx: &cro
     };
     loop {
         let recs1 = read_flat_batch(&mut r1_reader, batch_size)?;
-        if recs1.offsets.is_empty() { break; }
+        if recs1.offsets.is_empty() {
+            // Receive the matching EOF before joining. An extra batch means R2
+            // is longer, and its producer may be blocked on a full channel.
+            if let Ok(Some(_)) = r2_rx.recv() {
+                anyhow::bail!("R1 file ended before R2");
+            }
+            break;
+        }
         let recs2 = match r2_rx.recv() {
             Ok(Some(r2)) => r2,
             Ok(None) => anyhow::bail!("R2 file ended before R1"),
@@ -916,6 +915,7 @@ fn read_paired_batches(r1_path: &str, r2_path: &str, batch_size: usize, tx: &cro
         if tx.send(ReadBatch { batch1: recs1, batch2: Some(recs2) }).is_err() { break; }
     }
 
+    drop(r2_rx);
     match r2_handle.join() {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(e),
@@ -971,17 +971,12 @@ fn read_flat_batch(reader: &mut FastxReader, n: usize) -> Result<FlatBatch> {
         match reader.next() {
             Some(Ok(rec)) => {
                 let seq = rec.seq();
-                if !seq.is_empty() {
-                    let h_start = data.len();
-                    data.extend_from_slice(rec.id());
-                    let h_end = data.len();
-
-                    let s_start = data.len();
-                    data.extend_from_slice(&seq);
-                    let s_end = data.len();
-
-                    offsets.push((h_start, h_end, s_start, s_end));
-                }
+                anyhow::ensure!(!seq.is_empty(), "Empty sequence in read {}", String::from_utf8_lossy(rec.id()));
+                let start = data.len();
+                data.extend_from_slice(rec.id());
+                let end = data.len();
+                data.extend_from_slice(&seq);
+                offsets.push((start, end, end, data.len()));
             }
             Some(Err(e)) => return Err(anyhow::anyhow!("Error reading records: {}", e)),
             None => break,
@@ -1085,6 +1080,22 @@ mod interleaved_tests {
         let batches = rx.into_iter().collect();
         std::fs::remove_file(path).unwrap();
         (result, batches)
+    }
+
+    #[test]
+    fn split_mates_must_reach_eof_together() {
+        let path = std::env::temp_dir().join(format!("tdkc-pairs-{}", std::process::id()));
+        let mate = path.with_extension("r2");
+        let record = "@read\nACGT\n+\nIIII\n";
+        std::fs::write(&path, record.repeat(2)).unwrap();
+        for n in [1, 2, 3, 20] {
+            std::fs::write(&mate, record.repeat(n)).unwrap();
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let result = read_paired_batches(path.to_str().unwrap(), mate.to_str().unwrap(), 2, &tx, false, 1);
+            assert_eq!(result.is_ok(), n == 2, "{result:?}");
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(mate).unwrap();
     }
 
     #[test]

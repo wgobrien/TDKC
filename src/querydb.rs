@@ -175,11 +175,12 @@ impl QueryDb {
             let tw = crate::database::infer_taxid_width(ftx.metadata()?.len(), num_minimizers)?;
             crate::database::check_taxid_width(meta_width, tw)?;
             let stride = 2 + tw;
-            let mut out: Vec<u8> = Vec::with_capacity(num_minimizers * stride + 8);
-            unsafe { out.set_len(num_minimizers * stride) };
+            // Keep the trailing read padding zeroed and out of the parallel chunks.
+            let data_len = num_minimizers * stride;
+            let mut out = vec![0u8; data_len + 8];
             const CH: usize = 1 << 20;
             let err = std::sync::Mutex::new(None::<std::io::Error>);
-            out.par_chunks_mut(CH * stride).enumerate().for_each(|(ci, dst)| {
+            out[..data_len].par_chunks_mut(CH * stride).enumerate().for_each(|(ci, dst)| {
                 let base = ci * CH;
                 let n = dst.len() / stride;
                 let mut fp = vec![0u8; n * 2];
@@ -203,7 +204,6 @@ impl QueryDb {
             if let Some(e) = err.into_inner().unwrap() {
                 return Err(e).context("reading .fp/.taxid");
             }
-            out.extend_from_slice(&[0u8; 8]);
             #[cfg(target_os = "linux")]
             unsafe {
                 libc::madvise(out.as_mut_ptr() as *mut libc::c_void, out.len(), libc::MADV_HUGEPAGE);
@@ -315,6 +315,8 @@ impl QueryDb {
             eprintln!("Added {} domain-level nodes to the taxonomy ({} taxa total)", new_nodes.len(), n);
             self.index_to_taxid = taxids;
             self.ancestor_matrix = anc;
+        } else {
+            return;
         }
         let (mw, dl, am, dm, dn) = derived_tables(&self.index_to_taxid, &self.ancestor_matrix);
         self.mask_words = mw;

@@ -1,10 +1,16 @@
+use std::collections::VecDeque;
+
 const INVALID: u8 = 0xFF;
 const BASE_LUT: [u8; 256] = {
     let mut lut = [INVALID; 256];
-    lut[b'A' as usize] = 0; lut[b'a' as usize] = 0;
-    lut[b'C' as usize] = 1; lut[b'c' as usize] = 1;
-    lut[b'G' as usize] = 2; lut[b'g' as usize] = 2;
-    lut[b'T' as usize] = 3; lut[b't' as usize] = 3;
+    lut[b'A' as usize] = 0;
+    lut[b'a' as usize] = 0;
+    lut[b'C' as usize] = 1;
+    lut[b'c' as usize] = 1;
+    lut[b'G' as usize] = 2;
+    lut[b'g' as usize] = 2;
+    lut[b'T' as usize] = 3;
+    lut[b't' as usize] = 3;
     lut
 };
 
@@ -27,7 +33,7 @@ pub struct MinimizerScanner {
 
 impl MinimizerScanner {
     pub fn new(k: usize, l: usize, spaced_seed_mask: u64, toggle_mask: u64) -> Self {
-        assert!(l <= 31, "l too big! l has to be <= 31");
+        assert!((1..=31).contains(&l), "l must be in 1..=31");
         assert!(k >= l, "k too small! k has to be >= l");
         let lmer_mask = (1u64 << (l * 2)) - 1;
         Self {
@@ -41,7 +47,17 @@ impl MinimizerScanner {
     }
 
     pub fn scan_into(&self, seq: &[u8], out: &mut Vec<u64>) {
+        self.scan_with_queue(seq, out, &mut VecDeque::new());
+    }
+
+    pub(crate) fn scan_with_queue(
+        &self,
+        seq: &[u8],
+        out: &mut Vec<u64>,
+        queue: &mut VecDeque<(u64, usize)>,
+    ) {
         out.clear();
+        queue.clear();
 
         if seq.len() < self.k {
             return;
@@ -49,7 +65,7 @@ impl MinimizerScanner {
 
         let num_kmers = seq.len() - self.k + 1;
         out.reserve(num_kmers);
-        let mut queue = RingDeque::new();
+        queue.reserve(self.k - self.l + 1);
 
         let k = self.k;
         let l = self.l;
@@ -89,29 +105,22 @@ impl MinimizerScanner {
                 }
                 let candidate = can ^ toggle_mask;
 
-                while !queue.is_empty() && queue.back().0 > candidate {
-                    queue.pop_back();
-                }
-                let pos = (i + 1 - l) as u32;
-                queue.push_back((candidate, pos));
-
-                let window_start = if (pos as usize) + l >= k {
-                    (pos as usize + l - k) as u32
-                } else {
-                    0
-                };
-
-                while !queue.is_empty() && queue.front().1 < window_start {
+                let start = (i + 1).saturating_sub(k);
+                if queue.front().is_some_and(|&(_, pos)| pos < start) {
                     queue.pop_front();
                 }
+                while queue.back().is_some_and(|&(value, _)| value >= candidate) {
+                    queue.pop_back();
+                }
+                queue.push_back((candidate, i + 1 - l));
             }
 
             if i + 1 < k {
                 continue;
             }
 
-            if valid >= k - 1 && !queue.is_empty() {
-                let (min_val, _) = queue.front();
+            if valid >= k {
+                let (min_val, _) = queue[0];
                 out.push(min_val ^ toggle_mask);
             } else {
                 out.push(u64::MAX);
@@ -144,59 +153,26 @@ pub fn create_spaced_seed_mask(pattern: &str) -> u64 {
     mask
 }
 
-struct RingDeque {
-    vals: [(u64, u32); 64],
-    head: u32,
-    len: u32,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl RingDeque {
-    #[inline(always)]
-    fn new() -> Self {
-        Self {
-            vals: [(0u64, 0u32); 64],
-            head: 0,
-            len: 0,
+    #[test]
+    fn ambiguous_windows_and_long_runs() {
+        let mut out = Vec::new();
+        for k in [35, 94, 120] {
+            let scan =
+                MinimizerScanner::new(k, 31, create_spaced_seed_mask(SPACED_PATTERN), TOGGLE_MASK);
+            let mut seq = vec![b'A'; 2 * k];
+            seq[k] = b'N';
+            seq.extend(vec![b'C'; 2 * k]);
+            scan.scan_into(&seq, &mut out);
+            let mut single = Vec::new();
+            for (i, window) in seq.windows(k).enumerate() {
+                scan.scan_into(window, &mut single);
+                assert_eq!(out[i], single[0]);
+                assert_eq!(out[i] == u64::MAX, window.contains(&b'N'));
+            }
         }
-    }
-
-    #[inline(always)]
-    fn clear(&mut self) {
-        self.head = 0;
-        self.len = 0;
-    }
-
-    #[inline(always)]
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[inline(always)]
-    fn back(&self) -> (u64, u32) {
-        let idx = (self.head + self.len - 1) & 63;
-        self.vals[idx as usize]
-    }
-
-    #[inline(always)]
-    fn front(&self) -> (u64, u32) {
-        self.vals[self.head as usize]
-    }
-
-    #[inline(always)]
-    fn pop_back(&mut self) {
-        self.len -= 1;
-    }
-
-    #[inline(always)]
-    fn pop_front(&mut self) {
-        self.head = (self.head + 1) & 63;
-        self.len -= 1;
-    }
-
-    #[inline(always)]
-    fn push_back(&mut self, val: (u64, u32)) {
-        let idx = (self.head + self.len) & 63;
-        self.vals[idx as usize] = val;
-        self.len += 1;
     }
 }

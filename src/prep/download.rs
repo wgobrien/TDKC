@@ -7,7 +7,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
-use async_compression::tokio::bufread::GzipDecoder;
+use async_compression::tokio::bufread::{GzipDecoder, ZstdDecoder};
+use crate::custom::FastaCompression;
 use async_trait::async_trait;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -411,7 +412,7 @@ pub async fn fetch_assembly_summary(
     Ok(out)
 }
 
-const ACC2TAXID_SOURCES: [&str; 2] =
+pub(super) const ACC2TAXID_SOURCES: [&str; 2] =
     ["nucl_gb.accession2taxid.gz", "nucl_wgs.accession2taxid.gz"];
 
 pub async fn prefetch_acc2taxid(backend: &Arc<dyn Backend>, tax_dir: &Path) -> Result<()> {
@@ -423,6 +424,167 @@ pub async fn prefetch_acc2taxid(backend: &Arc<dyn Backend>, tax_dir: &Path) -> R
         }
     }
     Ok(())
+}
+
+pub async fn prefetch_taxutils_acc2taxid(tax_dir: &Path, threads: usize) -> Result<()> {
+    let tax_dir = tax_dir.to_path_buf();
+    let worker_count = threads.max(1);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let started = Instant::now();
+        eprintln!(
+            "Preparing taxutils accession database in {} (low_memory=false, wgs=true, threads={})...",
+            tax_dir.display(),
+            worker_count
+        );
+        taxutils::ensure_accession_database(
+            &tax_dir,
+            taxutils::AccessionDatabaseOptions {
+                refresh: false,
+                wgs: true,
+                threads: Some(worker_count),
+            },
+        )
+        .with_context(|| format!("prepare taxutils accession database in {}", tax_dir.display()))?;
+        eprintln!(
+            "Taxutils accession database ready in {:.2?}.",
+            started.elapsed()
+        );
+        Ok(())
+    })
+    .await
+    .context("taxutils accession database preparation worker panicked")?
+}
+
+pub async fn fetch_acc2taxid_taxutils(
+    wanted: &std::collections::HashSet<String>,
+    tax_dir: &Path,
+    threads: usize,
+) -> Result<FxHashMap<String, u32>> {
+    if wanted.is_empty() {
+        return Ok(FxHashMap::default());
+    }
+    let tax_dir = tax_dir.to_path_buf();
+    let wanted = wanted.clone();
+    tokio::task::spawn_blocking(move || lookup_taxutils_local(&tax_dir, wanted, threads))
+        .await
+        .context("taxutils accession lookup worker panicked")?
+}
+
+const TAXUTILS_MAX_READERS: usize = 16;
+const TAXUTILS_SHARD_THRESHOLD: usize = 100_000;
+
+pub(super) fn lookup_taxutils_local(
+    tax_dir: &Path,
+    wanted: std::collections::HashSet<String>,
+    threads: usize,
+) -> Result<FxHashMap<String, u32>> {
+    lookup_taxutils_sharded(tax_dir, wanted, threads, TAXUTILS_SHARD_THRESHOLD)
+}
+
+fn lookup_taxutils_sharded(
+    tax_dir: &Path,
+    wanted: std::collections::HashSet<String>,
+    threads: usize,
+    shard_threshold: usize,
+) -> Result<FxHashMap<String, u32>> {
+    if wanted.is_empty() {
+        return Ok(FxHashMap::default());
+    }
+    let wanted_count = wanted.len();
+    let worker_count = threads.max(1);
+    let lookup_started = Instant::now();
+    let reader_count = if worker_count > 1 && wanted_count >= shard_threshold.max(2) {
+        worker_count.min(TAXUTILS_MAX_READERS).min(wanted_count)
+    } else {
+        1
+    };
+
+    eprintln!(
+        "Looking up {} accessions via taxutils in {} (low_memory=false, wgs=true, threads={}, readers={})...",
+        wanted_count,
+        tax_dir.display(),
+        worker_count,
+        reader_count
+    );
+
+    let out = if reader_count <= 1 {
+        let resolved = taxutils::lookup_accession_taxids(
+            tax_dir,
+            wanted,
+            false,
+            true,
+            Some(worker_count),
+        )
+        .with_context(|| format!("taxutils accession lookup in {}", tax_dir.display()))?;
+        convert_taxutils_map(resolved)?
+    } else {
+        // Ensure the SQLite database exists once upfront before fanning out concurrent readers.
+        taxutils::ensure_accession_database(
+            tax_dir,
+            taxutils::AccessionDatabaseOptions {
+                refresh: false,
+                wgs: true,
+                threads: Some(worker_count),
+            },
+        )
+        .with_context(|| format!("prepare taxutils accession database in {}", tax_dir.display()))?;
+
+        let mut shards: Vec<std::collections::HashSet<String>> = (0..reader_count)
+            .map(|_| std::collections::HashSet::with_capacity(wanted_count.div_ceil(reader_count)))
+            .collect();
+        for (idx, accession) in wanted.into_iter().enumerate() {
+            shards[idx % reader_count].insert(accession);
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(reader_count)
+            .thread_name(|idx| format!("tdkc-taxutils-{idx}"))
+            .build()
+            .context("build taxutils lookup thread pool")?;
+        let partials: Vec<Result<FxHashMap<String, u32>>> = pool.install(|| {
+            shards
+                .into_par_iter()
+                .map(|shard| {
+                    let resolved = taxutils::lookup_accession_taxids(
+                        tax_dir,
+                        shard,
+                        false,
+                        true,
+                        Some(1),
+                    )
+                    .with_context(|| format!("taxutils accession lookup in {}", tax_dir.display()))?;
+                    convert_taxutils_map(resolved)
+                })
+                .collect()
+        });
+
+        let mut merged = FxHashMap::with_capacity_and_hasher(wanted_count, Default::default());
+        for partial in partials {
+            merged.extend(partial?);
+        }
+        merged
+    };
+
+    eprintln!(
+        "Resolved {} of {} accessions via taxutils in {:.2?}.",
+        out.len(),
+        wanted_count,
+        lookup_started.elapsed()
+    );
+    Ok(out)
+}
+
+fn convert_taxutils_map(
+    resolved: std::collections::HashMap<String, taxutils::TaxonId>,
+) -> Result<FxHashMap<String, u32>> {
+    let mut out = FxHashMap::with_capacity_and_hasher(resolved.len(), Default::default());
+    for (accession, taxid) in resolved {
+        let taxid = u32::try_from(taxid).with_context(|| {
+            format!("taxutils returned out-of-range taxid {taxid} for accession {accession}")
+        })?;
+        out.insert(accession, taxid);
+    }
+    Ok(out)
 }
 
 pub async fn fetch_acc2taxid_filtered(
@@ -445,59 +607,61 @@ pub async fn fetch_acc2taxid_filtered(
         local_paths.push(local);
     }
 
-    let wanted: FxHashSet<Vec<u8>> = wanted
-        .iter()
-        .map(|accession| accession.as_bytes().to_vec())
-        .collect();
+    let wanted = wanted.iter().map(|id| id.as_bytes().to_vec()).collect();
+    tokio::task::spawn_blocking(move || lookup_local(&local_paths, wanted, threads))
+        .await.context("accession lookup worker panicked")?
+}
+
+pub(super) fn lookup_local(
+    local_paths: &[PathBuf],
+    wanted: FxHashSet<Vec<u8>>,
+    threads: usize,
+) -> Result<FxHashMap<String, u32>> {
     let wanted_count = wanted.len();
     let worker_count = threads.max(1);
     let lookup_started = Instant::now();
-    let out = tokio::task::spawn_blocking(move || -> Result<FxHashMap<Vec<u8>, u32>> {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(worker_count)
-            .thread_name(|idx| format!("tdkc-acc2taxid-{idx}"))
-            .build()
-            .context("build accession lookup thread pool")?;
-        pool.install(|| {
-            let mut unresolved = wanted;
-            let mut out: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
-            for path in local_paths {
-                if unresolved.is_empty() {
-                    break;
-                }
-                let bytes = std::fs::metadata(&path)?.len();
-                let source_started = Instant::now();
-                eprintln!(
-                    "Scanning {} ({}) for {} unresolved accessions with {} threads...",
-                    path.display(),
-                    format_bytes(bytes),
-                    unresolved.len(),
-                    worker_count
-                );
-                let hits = scan_acc2taxid_file(
-                    &path,
-                    Arc::new(unresolved.clone()),
-                    worker_count,
-                    64 * 1024 * 1024,
-                )?;
-                let hit_count = hits.len();
-                for (accession, taxid) in hits {
-                    out.entry(accession).or_insert(taxid);
-                }
-                unresolved.retain(|accession| !out.contains_key(accession.as_slice()));
-                eprintln!(
-                    "Scanned {} in {:.2?}: {} hits, {} unresolved.",
-                    path.display(),
-                    source_started.elapsed(),
-                    hit_count,
-                    unresolved.len()
-                );
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_count)
+        .thread_name(|idx| format!("tdkc-acc2taxid-{idx}"))
+        .build()
+        .context("build accession lookup thread pool")?;
+    let out = pool.install(|| -> Result<_> {
+        let mut unresolved = wanted;
+        let mut out: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
+        for path in local_paths {
+            if unresolved.is_empty() {
+                break;
             }
-            Ok(out)
-        })
-    })
-    .await
-    .context("accession lookup worker panicked")??;
+            let bytes = std::fs::metadata(path)?.len();
+            let source_started = Instant::now();
+            eprintln!(
+                "Scanning {} ({}) for {} unresolved accessions with {} threads...",
+                path.display(),
+                format_bytes(bytes),
+                unresolved.len(),
+                worker_count
+            );
+            let hits = scan_acc2taxid_file(
+                path,
+                Arc::new(unresolved.clone()),
+                worker_count,
+                64 * 1024 * 1024,
+            )?;
+            let hit_count = hits.len();
+            for (accession, taxid) in hits {
+                out.entry(accession).or_insert(taxid);
+            }
+            unresolved.retain(|accession| !out.contains_key(accession.as_slice()));
+            eprintln!(
+                "Scanned {} in {:.2?}: {} hits, {} unresolved.",
+                path.display(),
+                source_started.elapsed(),
+                hit_count,
+                unresolved.len()
+            );
+        }
+        Ok(out)
+    })?;
 
     let mut string_out = FxHashMap::default();
     for (accession, taxid) in out {
@@ -752,20 +916,20 @@ pub async fn fetch_and_decompress_to(
     Ok(accs)
 }
 
-pub async fn stream_local_raw(path: &str) -> Result<(BoxedReader, ShaHandle)> {
+pub async fn stream_local(path: &str, compression: FastaCompression) -> Result<(BoxedReader, ShaHandle)> {
     let f = tokio::fs::File::open(path).await
         .with_context(|| format!("failed to open local file {}", path))?;
     let (rdr, h) = Sha256Reader::new(f);
-    Ok((Box::pin(rdr), h))
-}
-
-pub async fn stream_local_gz(path: &str) -> Result<(BoxedReader, ShaHandle)> {
-    let f = tokio::fs::File::open(path).await
-        .with_context(|| format!("failed to open local file {}", path))?;
-    let (rdr, h) = Sha256Reader::new(f);
-    let buffered = BufReader::new(rdr);
-    let decoder = GzipDecoder::new(buffered);
-    Ok((Box::pin(decoder), h))
+    let reader: BoxedReader = match compression {
+        FastaCompression::Plain => Box::pin(rdr),
+        FastaCompression::Gzip => Box::pin(GzipDecoder::new(BufReader::new(rdr))),
+        FastaCompression::Zstd => {
+            let mut decoder = ZstdDecoder::new(BufReader::new(rdr));
+            decoder.multiple_members(true);
+            Box::pin(decoder)
+        }
+    };
+    Ok((reader, h))
 }
 
 #[cfg(test)]
@@ -818,5 +982,49 @@ mod tests {
         assert_eq!(parallel.get(b"Z999999.2".as_slice()), Some(&9999));
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn sharded_taxutils_lookup_matches_single_reader() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdkc-taxutils-shard-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_gz = |name: &str, body: &str| {
+            let file = StdFile::create(dir.join(name)).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            enc.write_all(body.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        };
+
+        let mut gb = String::from("accession\taccession.version\ttaxid\tgi\n");
+        for i in 0..20 {
+            gb.push_str(&format!("GB{i:06}\tGB{i:06}.1\t{}\t1\n", 1000 + i));
+        }
+        let mut wgs = String::from("accession\taccession.version\ttaxid\tgi\n");
+        for i in 0..20 {
+            wgs.push_str(&format!("WGS{i:05}\tWGS{i:05}.1\t{}\t2\n", 2000 + i));
+        }
+        write_gz("nucl_gb.accession2taxid.gz", &gb);
+        write_gz("nucl_wgs.accession2taxid.gz", &wgs);
+
+        let wanted: std::collections::HashSet<String> = (0..20)
+            .map(|i| format!("GB{i:06}.1"))
+            .chain((0..20).map(|i| format!("WGS{i:05}.1")))
+            .chain(["MISSING.1".to_string()])
+            .collect();
+
+        let single = lookup_taxutils_sharded(&dir, wanted.clone(), 1, 2).unwrap();
+        let sharded = lookup_taxutils_sharded(&dir, wanted, 4, 2).unwrap();
+        assert_eq!(sharded, single);
+        assert_eq!(sharded.len(), 40);
+        assert_eq!(sharded.get("GB000005.1"), Some(&1005));
+        assert_eq!(sharded.get("WGS00012.1"), Some(&2012));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

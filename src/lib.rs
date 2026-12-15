@@ -22,3 +22,5 @@ pub mod utils;
 pub mod mphf;
 pub mod querydb;
 pub mod pgz;
+mod references;
+pub(crate) mod wire;

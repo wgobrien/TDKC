@@ -1,6 +1,6 @@
+use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use anyhow::{Context, Result};
 
 pub struct Sample {
     pub name: String,
@@ -9,92 +9,81 @@ pub struct Sample {
     pub interleaved: bool,
 }
 
-// This will automatically detect reads, and run them sequentially
 pub fn discover_samples(dir: &Path) -> Result<Vec<Sample>> {
-    let mut sample_map: HashMap<String, Sample> = HashMap::new();
-
-    for entry in std::fs::read_dir(dir).context("Failed to read input dir")? {
-        let entry = entry?;
-        let path = entry.path();
-
-        if !path.is_file() {
-            continue;
-        }
-
-        let file_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-        
-        let is_fastq = file_name.ends_with(".fastq") 
-            || file_name.ends_with(".fq") 
-            || file_name.ends_with(".fastq.gz") 
-            || file_name.ends_with(".fq.gz");
-
-        if !is_fastq {
-            continue;
-        }
-
-        let (sample_name, is_r1, is_r2) = if let Some(idx) = file_name.find("_R1") {
-            (file_name[..idx].to_string(), true, false)
-        } else if let Some(idx) = file_name.find("_R2") {
-            (file_name[..idx].to_string(), false, true)
-        } else {
-            // now just assume this is single ended
-            let name = file_name.split(".f").next().unwrap_or(&file_name).to_string();
-            (name, true, false)
-        };
-
-        let entry = sample_map.entry(sample_name.clone()).or_insert(Sample {
-            name: sample_name,
-            r1: PathBuf::new(),
-            r2: None,
-            interleaved: false,
-        });
-
-        if is_r1 {
-            entry.r1 = path;
-        } else if is_r2 {
-            entry.r2 = Some(path);
-        }
-    }
-
-    let mut valid_samples: Vec<Sample> = sample_map.into_values()
-        .filter(|s| s.r1.exists())
-        .collect();
-
-    // sort so it processes from A01 through H12 cleanly
-    valid_samples.sort_by(|a, b| a.name.cmp(&b.name));
-    
-    Ok(valid_samples)
+    discover(dir, false)
 }
 
-/// Every FASTQ is an independent interleaved sample, regardless of mate-like filenames.
 pub fn discover_interleaved_samples(dir: &Path) -> Result<Vec<Sample>> {
-    let mut samples = Vec::new();
-    let mut names = std::collections::HashSet::new();
+    discover(dir, true)
+}
+
+fn discover(dir: &Path, interleaved: bool) -> Result<Vec<Sample>> {
+    let mut samples = HashMap::new();
     for entry in std::fs::read_dir(dir).context("Failed to read input dir")? {
         let path = entry?.path();
         if !path.is_file() {
             continue;
         }
         let filename = path.file_name().unwrap_or_default().to_string_lossy();
-        let Some(name) = [".fastq.gz", ".fq.gz", ".fastq", ".fq"]
+        let Some(stem) = [".fastq.gz", ".fq.gz", ".fastq", ".fq"]
             .iter()
             .find_map(|ext| filename.strip_suffix(ext))
         else {
             continue;
         };
-        if !names.insert(name.to_owned()) {
-            anyhow::bail!(
-                "Duplicate interleaved sample name '{}' in {}",
-                name,
-                dir.display()
-            );
-        }
-        samples.push(Sample {
-            name: name.to_owned(),
-            r1: path,
-            r2: None,
-            interleaved: true,
+        // Remove only the mate token. Lane and chunk suffixes identify distinct inputs.
+        let mate = (!interleaved)
+            .then(|| stem.rsplit_once("_R"))
+            .flatten()
+            .filter(|(_, tail)| {
+                matches!(
+                    tail.as_bytes(),
+                    [b'1' | b'2'] | [b'1' | b'2', b'_' | b'.', ..]
+                )
+            });
+        let (name, r2) = match mate {
+            Some((base, tail)) => (format!("{base}{}", &tail[1..]), tail.starts_with('2')),
+            None => (stem.to_string(), false),
+        };
+        // Only pair names with the mate token in the same position.
+        let token = mate.map(|(base, _)| base.len());
+        let (position, sample) = samples.entry(name.clone()).or_insert_with(|| {
+            (
+                token,
+                Sample {
+                    name,
+                    r1: PathBuf::new(),
+                    r2: None,
+                    interleaved,
+                },
+            )
         });
+        anyhow::ensure!(
+            *position == token,
+            "Conflicting input names for sample {}",
+            sample.name
+        );
+        let slot = if r2 {
+            sample.r2.get_or_insert_with(PathBuf::new)
+        } else {
+            &mut sample.r1
+        };
+        anyhow::ensure!(
+            slot.as_os_str().is_empty(),
+            "Duplicate input for sample {}: {} and {}",
+            sample.name,
+            slot.display(),
+            path.display()
+        );
+        *slot = path;
+    }
+    let mut samples: Vec<_> = samples.into_values().map(|(_, sample)| sample).collect();
+    for sample in &samples {
+        anyhow::ensure!(
+            !sample.r1.as_os_str().is_empty(),
+            "Missing R1 for sample {}",
+            sample.name
+        );
     }
     samples.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(samples)
@@ -128,7 +117,24 @@ mod tests {
             let normal = discover_samples(&dir)?;
             assert!(normal.iter().all(|s| !s.interleaved));
             assert!(normal.iter().any(|s| s.name == "z" && s.r2.is_some()));
+            for chunk in ["001", "002"] {
+                for mate in [1, 2] {
+                    std::fs::write(dir.join(format!("a_R{mate}_{chunk}.fq")), b"")?;
+                }
+            }
+            let chunks = discover_samples(&dir)?;
+            assert_eq!(
+                chunks
+                    .iter()
+                    .filter(|s| s.name.starts_with("a_") && s.r2.is_some())
+                    .count(),
+                2
+            );
+            std::fs::write(dir.join("b_R2.fq"), b"")?;
+            assert!(discover_samples(&dir).is_err());
+            std::fs::remove_file(dir.join("b_R2.fq"))?;
             std::fs::write(dir.join("b.fastq.gz"), b"")?;
+            assert!(discover_samples(&dir).is_err());
             assert!(discover_interleaved_samples(&dir)
                 .err()
                 .unwrap()

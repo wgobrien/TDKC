@@ -71,7 +71,7 @@ tdkc prep \
 
 **Adding a user-supplied FASTA (GenBank / WGS)**
 
-Use `--custom` to process a local FASTA without downloading RefSeq or UniVec sequences. If the database has no `taxonomy/` directory, TDKC downloads the taxonomy and accession maps once; an existing taxonomy directory is always used offline.
+Use `--custom` to process a local FASTA or a comma-separated list of FASTAs without downloading RefSeq or UniVec sequences. TDKC reads plain FASTA and streams gzip (`.gz`) and Zstandard (`.zst`) inputs directly. If the database has no `taxonomy/` directory, TDKC downloads the taxonomy and accession maps once. An existing taxonomy directory is used offline.
 
 ```bash
 tdkc prep \
@@ -82,13 +82,13 @@ tdkc prep \
 
 Custom files are identified from the sanitized input basename plus a short SHA-256. Headers must use an NCBI accession (including its version when available) as the first whitespace-delimited token. TDKC resolves those accessions through the GenBank and WGS accession maps and stages only target-subtree records as `genome/_target.my_genbank_sequences_a1b2c3d4e5f6.fna`. Unmapped records are reported and ignored. Repeating `prep` adds more hashed FASTAs to the same database.
 
-Pass `--domain` to retain mapped non-target records as `genome/_domain.my_genbank_sequences_a1b2c3d4e5f6.fna` and register that disjoint shard for `build-domain`. Without `--domain`, non-target records are discarded. Custom non-target records never participate in the main build's minimizer challenge, so they cannot remove target minimizers contributed by the same custom FASTA. Known names such as `human`, `bacteria`, `archaea`, `viral`, and `fungi` infer their reporting taxid; otherwise pass `--domain-taxid`.
+Pass `--domain` to retain mapped non-target records from each FASTA in a separate shard such as `genome/_domain.my_genbank_sequences_a1b2c3d4e5f6.fna` and register each shard for `build-domain`. This also makes those records available to `tdkc build --challenge`. Without `--domain`, every FASTA still contributes its mapped target records, and non-target records are discarded. TDKC infers each reporting taxid from the filename. If a reporting taxid needs an explicit override, add that FASTA in a single-file command with `--domain-taxid`.
 
 Custom entries prepared by earlier TDKC versions keep their existing full-FASTA layout. Re-add or rebuild those entries to opt into partitioning.
 
 ```bash
 tdkc prep -t data/targets.txt --db tdkc_db/ \
-  --custom /data/human.fna --domain
+  --custom /data/human.fna,/data/fungi.fna.gz,/data/bacteria.fna.zst --domain
 
 tdkc prep -t data/targets.txt --db tdkc_db/ \
   --custom /data/wastewater.fna --domain --domain-taxid 12345
@@ -99,21 +99,51 @@ tdkc prep -t data/targets.txt --db tdkc_db/ \
 | `--domains` | `bacteria,viral,archaea,human,plasmid` | Comma-separated RefSeq domains to download. Valid values: `bacteria`, `viral`, `archaea`, `human`, `fungi`, `invertebrate`, `plant`, `plasmid`, `protozoa`. UniVec_Core is always included automatically. |
 | `-t` / `--targets` | — | Path to targets file (one NCBI taxid per line, any rank). A copy is saved into the db dir as `targets.txt`. |
 | `-d` / `--db` | `tdkc_db` | Database output directory. This becomes the input for every subsequent command. |
-| `--custom` | — | Process a local FASTA without downloading sequence datasets. |
-| `--domain` | off | Retain mapped custom non-target records for a query-time domain Bloom filter. |
-| `--domain-taxid` | inferred | Reporting taxid for an unrecognized custom domain name. |
+| `--custom` | — | Process one or more comma-separated local FASTAs without downloading sequence datasets. |
+| `--domain` | off | Retain each custom FASTA's mapped non-target records for its own query-time domain Bloom filter. |
+| `--domain-taxid` | inferred | Override the reporting taxid when adding a single custom FASTA. |
 | `--concurrent-downloads` | `6` | Number of genome files being streamed from NCBI in parallel. I don't recommend going over 6, NCBI server might complain... |
 | `-j` / `--threads` | all cores | CPU workers used to scan accession-to-taxid tables. |
 | `--in-flight-chunks` | `2` | Number of dust-masking jobs to run in parallel. Increase this separately from `-j` when memory allows. |
 | `--no-mask` | - | Skips dust-masking |
+| `--taxutils` | off | Use the `taxutils` crate (`TAXUTILS_GLOBALS=<db>/taxonomy`, `low_memory=false`, `wgs=true`) for indexed SQLite accession-to-taxid lookups instead of scanning uncompressed flat files. |
 
 
+
+### Reuse an existing genome collection offline
+
+To change targets, move the complete `genome/` and `taxonomy/` directories from a database built with this version into a fresh directory on the same filesystem. Keep the old database root and its `db.*` files in place. Run these commands after the previous build finishes.
+
+```bash
+mkdir db2
+mv db1/genome db1/taxonomy db2/
+tdkc prep --refresh --db db2 --targets targets2.txt
+tdkc build --db db2 -j 32
+tdkc build-domain --db db2 -j 32
+```
+
+Both databases can now run `query -b` and `serve -b`. To create a third database, move the two directories from `db2` to `db3` and repeat. Only the newest directory has the inputs needed for another refresh. Older releases without the root-level domain registry snapshot may still need `genome/domains.tsv` to query custom domains.
+
+- `--refresh` requires explicit `--db` and `--targets` arguments. It cannot be combined with `--domains`, `--custom`, `--domain`, or `--domain-taxid`. A compiled index or installed filter in the destination blocks refresh.
+- Refresh scans the retained FASTA files once and remembers record positions in memory. It uses the original `_prelim.*.txt` mappings and checks local accession tables for missing entries. It then copies only selected records, preserving masking. Refresh stays offline.
+- Reference TaxIDs missing from the local tree stay in the background with a warning. Requested target TaxIDs must exist in the tree and are checked before the genome scan.
+- Refresh saves successful accession lookups in `genome/resolved_accessions.tsv` before rechecking references, so a retry can reuse them even after a failed run.
+- Refresh reuses existing sequence hashes for unchanged files. The next `build-domain` computes any missing hashes before checking the Bloom filter cache.
+- Downloaded FASTAs already include their targets. For custom inputs prepared with `--domain`, keep both the `_domain.*.fna` and any `_target.*.fna` partitions. Without `--domain`, only the original targets were retained. Refresh cannot recover discarded records.
+- Refresh replaces `targets.txt`, `target.fasta`, `prelim_map.txt` and the preparation metadata. Old completion markers and downloaded target shards do not control the selection. If publication is interrupted, rerun the same refresh before building.
 
 ### 2. Build
 
-Distill the target k-mer index. 
+By default, `tdkc build` indexes target minimizers without scanning background FASTAs or removing shared minimizers.
+
 ```bash
 tdkc build --db tdkc_db/ -j 32
+```
+
+To remove target minimizers shared with non-target records, pass `--challenge`. This scans every `genome/*.fna` file, including custom domain shards, and skips records with target accessions.
+
+```bash
+tdkc build --db tdkc_db/ -j 32 --challenge
 ```
 
 Add `-a` to enable per-minimizer accession tracking (TDKC-A mode).
@@ -127,6 +157,7 @@ You can find an example `targets.txt` in the `data/` directory of this repo. The
 | `-k` | `35` | Window size k |
 | `-l` | `31` | Minimizer length l |
 | `-a` | off | Enable accession tracking |
+| `--challenge` | off | Remove target minimizers found in non-target records across all prepared genome FASTAs. |
 
 ---
 
@@ -155,7 +186,7 @@ tdkc query \
   -o results/
 ```
 
-TDKC auto-detects reads in the directory and processes them sequentially. Output files are written into the directory specified by `-o`.
+TDKC detects reads in the directory and processes samples sequentially. It keeps chunk suffixes when pairing files, so `sample_R1_001.fastq` and `sample_R2_001.fastq` produce `sample_001` under `-o`. Duplicate inputs for the same mate, R2 files without R1, unequal mate counts and empty sequences produce errors.
 
 Outputs: `results/sample.output` (per-read) and `results/sample.report`.
 
@@ -228,7 +259,25 @@ Using these flags provides detailed strain-level information:
 
 Domain bloom filters are driven by `<db>/genome/domains.tsv`. `prep` registers every downloaded domain and the disjoint non-target shard of every custom FASTA passed with `--domain`. With no selection flags, `build-domain` builds every registered entry; built-in flags such as `--bacteria` filter registry entries by label, including hashed custom files with that label.
 
-Filters retain minimizers exclusive to their domain taxid by challenging them against the other domain groups in the reference. Registered custom FASTAs participate in this distillation and retain their individual filter filenames. Older databases without a registry use the standard bacteria, archaea, viral, and fungi files.
+Each comparison group includes its complete retained references. Final filters exclude current target records and retain only minimizers exclusive to their reporting group. Changing bacterial targets alone can therefore reuse the viral filter. Changing bacterial reference sequences can also affect the viral filter.
+
+#### Filter reuse and storage
+
+`build-domain` automatically checks `genome/bloom_cache/` before constructing filters. The cache key includes the domain identity, reporting taxid, reference and excluded target fingerprints, comparison groups, scanner settings, FPR and algorithm version. If all requested filters match, all four construction passes are skipped. A partial rebuild can still read other references to compute comparisons.
+
+On Unix, TDKC reuses a read-only filter without rereading its contents when its device, inode, size and change time match the cache record. A size mismatch causes a rebuild. Other metadata changes trigger a SHA-256 check before linking. Use `--verify-cache` to check the contents of every requested cache hit, including files whose metadata is unchanged.
+
+After a partial rebuild, `query -b` and `serve -b` use only filters listed as compatible in the database manifest. Older databases without a manifest still use file discovery.
+
+**Upgrading existing databases** — The scanner now skips every window containing a base outside A, C, G and T, including masked bases such as N. With the original references available, rerun `build` with your original options and then `build-domain` to update both indexes. Background queries reject manifests that lack scanner settings or disagree with the index.
+
+The cache retains historical versions. `genome/bloom_cache/manifest.tsv` lists the versions, and `db.bloom_manifest.tsv` records the filters installed in this database. The root-level `domains.tsv` preserves query-time labels and taxids after the move. To confirm sharing, compare inode numbers on the same filesystem.
+
+```bash
+ls -li db1/db.*.bloom db2/db.*.bloom
+```
+
+Hard links require filesystem support. Keep the databases and cache on one filesystem to preserve sharing across moves. Treat the linked filters as immutable. Editing any link in place changes every database sharing that file. TDKC replaces links atomically when it installs a new version. Deleting a database root leaves other links intact.
 
 ```bash
 # Build all available domains
@@ -249,6 +298,7 @@ Activate at query time with `-b` to classify against broad domains too.
 |------|---------|-------------|
 | `-d` / `--db` | — | Database directory |
 | `-p` | `0.0001` | Bloom filter false positive rate (e.g. `0.001` for 0.1%) |
+| `--verify-cache` | off | Recompute SHA-256 before reusing each requested cached filter |
 | `-j` | all cores | Threads |
 | `--bacteria` / `--archaea` / `--viral` / `--fungi` | off | Select domains you want to include only. If none are passed, all available are built. |
 

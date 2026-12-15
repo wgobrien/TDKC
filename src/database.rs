@@ -369,7 +369,7 @@ impl KmerDatabase {
         }
         // .mphf
         {
-            let encoded = bincode::serialize(&self.mphf)?;
+            let encoded = crate::wire::serialize(&self.mphf)?;
             std::fs::write(format!("{}.mphf", prefix), &encoded)?;
         }
         // .fp
@@ -433,7 +433,7 @@ impl KmerDatabase {
        let mphf: Mphf<u64> = {
             let f = File::open(format!("{}.mphf", prefix)).context("Cannot open .mphf file")?;
             let reader = BufReader::new(f);
-            bincode::deserialize_from(reader)?
+            crate::wire::deserialize_from(reader)?
         };
 
         // .fp
@@ -618,7 +618,7 @@ impl DomainBloomFilter {
         let trailer_len = 4 + 8; // num_hashes + num_bits
         if data_len.checked_add(8 + trailer_len) != Some(file_len) {
             let mut reader = BufReader::new(File::open(path)?);
-            return bincode::deserialize_from(&mut reader).map_err(Into::into);
+            return crate::wire::deserialize_from(&mut reader);
         }
 
         let mut data = vec![0u8; data_len as usize];
@@ -683,7 +683,7 @@ mod bloom_load_tests {
     fn write_with_bincode(filter: &DomainBloomFilter, path: &std::path::Path) {
         let f = File::create(path).unwrap();
         let mut w = BufWriter::new(f);
-        bincode::serialize_into(&mut w, filter).unwrap();
+        crate::wire::serialize_into(&mut w, filter).unwrap();
         w.flush().unwrap();
     }
 

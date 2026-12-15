@@ -31,8 +31,13 @@ enum Commands {
         #[arg(short = 't', long)]
         targets: String,
 
-        #[arg(short = 'd', long, default_value = "tdkc_db")]
-        db: String,
+        /// Database directory (default tdkc_db, required for --refresh)
+        #[arg(short = 'd', long)]
+        db: Option<String>,
+
+        /// Reassess retained genomes offline using a new target list
+        #[arg(long, requires = "db", conflicts_with_all = ["custom", "domain", "domains", "domain_taxid"])]
+        refresh: bool,
 
         #[arg(long, default_value = "http")]
         backend: String,
@@ -52,21 +57,25 @@ enum Commands {
         )]
         threads: usize,
 
-        /// Local FASTA to process without downloading RefSeq or UniVec sequences
+        /// Local FASTA(s), comma-separated, with optional .gz or .zst compression
         #[arg(long)]
         custom: Option<String>,
 
-        /// Register the custom FASTA as a query-time domain
+        /// Register each custom FASTA's non-target records as a query-time domain
         #[arg(long, requires = "custom")]
         domain: bool,
 
-        /// Reporting taxid when a custom domain name cannot be inferred
+        /// Reporting taxid for a single custom FASTA
         #[arg(long, requires = "domain")]
         domain_taxid: Option<u32>,
 
         /// Skip dustmasker low-complexity masking
         #[arg(long)]
         no_mask: bool,
+
+        /// Use taxutils (indexed SQLite) for accession-to-taxid lookups
+        #[arg(long)]
+        taxutils: bool,
     },
 
     Build {
@@ -85,6 +94,10 @@ enum Commands {
 
         #[arg(short = 'a', long)]
         accession: bool,
+
+        /// Remove target minimizers shared with non-target records in any genome/*.fna file
+        #[arg(long)]
+        challenge: bool,
 
     },
 
@@ -147,6 +160,10 @@ enum Commands {
         #[arg(short = 'p', long, default_value_t = 0.0001)]
         fpr: f64,
 
+        /// Recompute SHA-256 even for unchanged, read-only cached filters
+        #[arg(long)]
+        verify_cache: bool,
+
         #[arg(long)]
         bacteria: bool,
 
@@ -201,6 +218,7 @@ fn main() -> anyhow::Result<()> {
             domains,
             targets,
             db,
+            refresh,
             backend,
             concurrent_downloads,
             in_flight_chunks,
@@ -209,7 +227,16 @@ fn main() -> anyhow::Result<()> {
             domain,
             domain_taxid,
             no_mask,
+            taxutils,
         } => {
+            let db = db.unwrap_or_else(|| "tdkc_db".into());
+            if taxutils {
+                let tax_dir = std::path::Path::new(&db).join("taxonomy");
+                std::env::set_var("TAXUTILS_GLOBALS", &tax_dir);
+            }
+            if refresh {
+                return prep::refresh(std::path::Path::new(&db), &targets, threads, taxutils);
+            }
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(prep::run_prep(prep::PrepConfig {
                 domains,
@@ -223,6 +250,7 @@ fn main() -> anyhow::Result<()> {
                 custom_domain: domain,
                 domain_taxid,
                 no_mask,
+                taxutils,
             }))?;
         }
 
@@ -230,28 +258,34 @@ fn main() -> anyhow::Result<()> {
             db,
             threads,
             accession,
+            challenge,
             window_size,
             minimizer_size,
         } => {
             let db_path = std::path::PathBuf::from(&db);
-            let genome_dir = db_path.join("genome");
-
-            let mut fasta_files: Vec<String> = Vec::new();
-            for entry in std::fs::read_dir(&genome_dir).with_context(|| format!("Can't read {}", genome_dir.display()))? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("fna") {
-                    continue;
+            prep::check_ready(&db_path)?;
+            let mut fasta_files = Vec::new();
+            if challenge {
+                let genome_dir = db_path.join("genome");
+                let entries = std::fs::read_dir(&genome_dir)
+                    .with_context(|| format!("Can't read {}", genome_dir.display()))?;
+                for entry in entries {
+                    let path = entry?.path();
+                    if path.extension().and_then(|s| s.to_str()) != Some("fna") {
+                        continue;
+                    }
+                    let metadata = path.metadata()?;
+                    if metadata.is_file() && metadata.len() > 0 {
+                        fasta_files.push(path.to_string_lossy().into_owned());
+                    }
                 }
-                let fname = path.file_name().unwrap_or_default().to_string_lossy();
-                if fname.starts_with('_') {
-                    continue;
+                fasta_files.sort();
+                if fasta_files.is_empty() {
+                    eprintln!("No nonempty genome/*.fna files found. Skipping challenge.");
                 }
-                fasta_files.push(path.to_string_lossy().into_owned());
             }
 
-            fasta_files.sort();
-
+            let domains = custom::load_domains(&db_path)?;
             build::run_build(build::BuildConfig {
                 fasta_files,
                 target_fasta_file: db_path.join("target.fasta").to_string_lossy().into_owned(),
@@ -259,13 +293,14 @@ fn main() -> anyhow::Result<()> {
                 targets_file: db_path.join("targets.txt").to_string_lossy().into_owned(),
                 nodes_file: db_path.join("taxonomy/nodes.dmp").to_string_lossy().into_owned(),
                 names_dmp_path: db_path.join("taxonomy/names.dmp").to_string_lossy().into_owned(),
-                domain_taxids: custom::load_domains(&db_path)?.into_iter().map(|d| d.taxid).collect(),
+                domain_taxids: domains.iter().map(|d| d.taxid).collect(),
                 db_prefix: db_path.join("db").to_string_lossy().into_owned(),
                 threads,
                 track_accessions: accession,
                 k: window_size,
                 l: minimizer_size,
             })?;
+            custom::save_snapshot(&db_path, &domains)?;
         }
 
         Commands::Query {
@@ -334,7 +369,8 @@ fn main() -> anyhow::Result<()> {
         Commands::BuildDomain {
             db,
             threads,
-            fpr, 
+            fpr,
+            verify_cache,
             bacteria,
             archaea,
             viral,
@@ -343,7 +379,8 @@ fn main() -> anyhow::Result<()> {
             build_domain::run_build_domain(build_domain::BuildDomainConfig {
                 db_dir: db,
                 threads,
-                fpr, 
+                fpr,
+                verify_cache,
                 bacteria,
                 archaea,
                 viral,
@@ -419,6 +456,49 @@ mod interleaved_cli_tests {
         );
         assert!(Cli::try_parse_from([
             "tdkc", "query", "-d", "db", "-1", "r1", "-2", "r2", "-o", "out"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn prep_taxutils_cli_flags() {
+        let parsed = Cli::try_parse_from([
+            "tdkc",
+            "prep",
+            "-t",
+            "targets.txt",
+            "--db",
+            "my_db",
+            "--taxutils",
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::Prep { taxutils, .. } => assert!(taxutils),
+            _ => panic!("expected Prep command"),
+        }
+
+        assert!(Cli::try_parse_from([
+            "tdkc",
+            "prep",
+            "-t",
+            "targets.txt",
+            "--db",
+            "my_db",
+            "--custom",
+            "seqs.fna",
+            "--taxutils",
+        ])
+        .is_ok());
+
+        assert!(Cli::try_parse_from([
+            "tdkc",
+            "prep",
+            "--refresh",
+            "-t",
+            "targets.txt",
+            "--db",
+            "my_db",
+            "--taxutils",
         ])
         .is_ok());
     }
